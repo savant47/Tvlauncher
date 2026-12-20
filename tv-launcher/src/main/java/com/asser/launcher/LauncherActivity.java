@@ -38,11 +38,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Default tvOS-inspired Android TV Home Screen (Zero-GMS, pure Java, minSdk 19).
- * Combines a slim utility bar, pinned favorites Dock, RTL-safe virtualized app grid,
- * and slide-over Control Center overlay.
+ * tvOS-inspired default TV Home Screen (Zero-GMS, pure Java, minSdk 19).
+ * - Deep-midnight XML backdrop (0KB bitmap RAM) + frosted glass Top Bar / Top Shelf / 16:9 Grid
+ * - Right-side safe padding so FloatingClockService never overlaps buttons
+ * - Hides in-activity header clock whenever FloatingClockService is active (no duplicate clock)
+ * - Deterministic visual LEFT/RIGHT/UP/DOWN traversal + custom res/anim/ transitions
+ * - Auto-resumes FloatingClockService on resume after PackageInstaller
  */
 public final class LauncherActivity extends Activity {
+    private static final int GRID_COLS = 4;
+
     private LauncherPrefs prefs;
     private ThemeTokens theme;
     private I18n i18n;
@@ -52,6 +57,7 @@ public final class LauncherActivity extends Activity {
     private ExecutorService bgExec;
 
     private FrameLayout rootFrame;
+    private LinearLayout topBar;
     private LinearLayout dockRow;
     private RtlSafeGridView appGrid;
     private TextView ramBadge;
@@ -59,9 +65,10 @@ public final class LauncherActivity extends Activity {
     private TextView clockBadge;
     private View connDot;
     private FrameLayout controlOverlay;
-    private View controlCenterBtn;
+    private View firstTopBtn;
 
     private BroadcastReceiver remoteKeyReceiver;
+    private BroadcastReceiver openCcReceiver;
     private BroadcastReceiver timeTickReceiver;
 
     @Override
@@ -72,7 +79,7 @@ public final class LauncherActivity extends Activity {
         i18n = new I18n(prefs.isArabic());
         bgExec = Executors.newFixedThreadPool(2);
         gridIconCache = new IconCache(this, 48);
-        dockIconCache = new IconCache(this, 48);
+        dockIconCache = new IconCache(this, 44);
 
         buildUi();
         startBackgroundServices();
@@ -86,7 +93,9 @@ public final class LauncherActivity extends Activity {
 
     private void buildUi() {
         rootFrame = new FrameLayout(this);
-        rootFrame.setBackgroundColor(theme.bgScreen);
+        if (theme.dark) rootFrame.setBackgroundResource(R.drawable.bg_tv_backdrop);
+        else rootFrame.setBackgroundColor(theme.bgScreen);
+
         if (Build.VERSION.SDK_INT >= 17) {
             rootFrame.setLayoutDirection(i18n.isArabic()
                     ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
@@ -98,11 +107,10 @@ public final class LauncherActivity extends Activity {
         int padV = ThemeTokens.dp(this, 16);
         mainCol.setPadding(padH, padV, padH, padV);
 
-        // 1. Slim tvOS Top Utility Bar
-        mainCol.addView(buildTopBar(), new LinearLayout.LayoutParams(
+        topBar = buildTopBar();
+        mainCol.addView(topBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 2. Pinned Favorites Dock
         TextView dockLbl = new TextView(this);
         dockLbl.setText(i18n.dockTitle());
         dockLbl.setTextColor(theme.textSecondary);
@@ -117,10 +125,9 @@ public final class LauncherActivity extends Activity {
         dockScroll.setHorizontalScrollBarEnabled(false);
         dockScroll.setBackground(theme.roundedRect(
                 theme.bgDock, theme.strokeSubtle,
-                ThemeTokens.dp(this, 20), Math.max(1, ThemeTokens.dp(this, 1))));
+                ThemeTokens.dp(this, 18), Math.max(1, ThemeTokens.dp(this, 1))));
         int dockPad = ThemeTokens.dp(this, 10);
         dockScroll.setPadding(dockPad, dockPad, dockPad, dockPad);
-
         dockRow = new LinearLayout(this);
         dockRow.setOrientation(LinearLayout.HORIZONTAL);
         dockRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -128,20 +135,19 @@ public final class LauncherActivity extends Activity {
         mainCol.addView(dockScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 3. All Apps Label + RTL-safe Virtualized GridView
         TextView gridLbl = new TextView(this);
         gridLbl.setText(i18n.allAppsTitle());
         gridLbl.setTextColor(theme.textSecondary);
         gridLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        glp.topMargin = ThemeTokens.dp(this, 14);
+        glp.topMargin = ThemeTokens.dp(this, 12);
         glp.bottomMargin = ThemeTokens.dp(this, 6);
         mainCol.addView(gridLbl, glp);
 
         appGrid = new RtlSafeGridView(this);
-        appGrid.setNumColumns(5);
-        int gap = ThemeTokens.dp(this, 10);
+        appGrid.setNumColumns(GRID_COLS);
+        int gap = ThemeTokens.dp(this, 12);
         appGrid.setHorizontalSpacing(gap);
         appGrid.setVerticalSpacing(gap);
         appGrid.setSelector(android.R.color.transparent);
@@ -150,52 +156,34 @@ public final class LauncherActivity extends Activity {
         appGrid.setAdapter(gridAdapter);
 
         appGrid.setOnEscapeUpListener(new RtlSafeGridView.OnEscapeUpListener() {
-            @Override
-            public void onEscapeUp() {
+            @Override public void onEscapeUp() {
                 if (dockRow.getChildCount() > 0 && dockRow.getChildAt(0).isFocusable()) {
                     dockRow.getChildAt(0).requestFocus();
-                } else if (controlCenterBtn != null) {
-                    controlCenterBtn.requestFocus();
+                } else if (firstTopBtn != null) {
+                    firstTopBtn.requestFocus();
                 }
             }
         });
         appGrid.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                gridAdapter.setSelectedPosition(pos);
-            }
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-                gridAdapter.setSelectedPosition(-1);
-            }
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { gridAdapter.setSelectedPosition(pos); }
+            @Override public void onNothingSelected(AdapterView<?> p) { gridAdapter.setSelectedPosition(-1); }
         });
         appGrid.setOnFocusChangeListener(new View.OnFocusChangeListener() {
-            @Override
-            public void onFocusChange(View v, boolean hasFocus) {
-                gridAdapter.notifyDataSetChanged();
-            }
+            @Override public void onFocusChange(View v, boolean hasFocus) { gridAdapter.notifyDataSetChanged(); }
         });
         appGrid.setOnItemClickListener(new AdapterView.OnItemClickListener() {
-            @Override
-            public void onItemClick(AdapterView<?> parent, View view, int pos, long id) {
-                launchApp(gridAdapter.getItem(pos));
-            }
+            @Override public void onItemClick(AdapterView<?> p, View v, int pos, long id) { launchApp(gridAdapter.getItem(pos)); }
         });
         appGrid.setOnItemLongClickListener(new AdapterView.OnItemLongClickListener() {
-            @Override
-            public boolean onItemLongClick(AdapterView<?> parent, View view, int pos, long id) {
-                AppInfo info = gridAdapter.getItem(pos);
-                DialogsHelper.showAppMenu(LauncherActivity.this, info, prefs, i18n,
-                        new Runnable() {
-                            @Override public void run() { loadInstalledApps(); }
-                        });
+            @Override public boolean onItemLongClick(AdapterView<?> p, View v, int pos, long id) {
+                DialogsHelper.showAppMenu(LauncherActivity.this, gridAdapter.getItem(pos), prefs, i18n,
+                        new Runnable() { @Override public void run() { loadInstalledApps(); } });
                 return true;
             }
         });
 
         mainCol.addView(appGrid, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
         rootFrame.addView(mainCol, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(rootFrame);
@@ -208,67 +196,68 @@ public final class LauncherActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackground(theme.roundedRect(
                 theme.bgTopBar, theme.strokeSubtle,
-                ThemeTokens.dp(this, 18), Math.max(1, ThemeTokens.dp(this, 1))));
+                ThemeTokens.dp(this, 16), Math.max(1, ThemeTokens.dp(this, 1))));
         int ph = ThemeTokens.dp(this, 14);
         int pv = ThemeTokens.dp(this, 8);
-        bar.setPadding(ph, pv, ph, pv);
+        // Reserve explicit right-side safe margin so top-right FloatingClockService NEVER overlaps buttons
+        int rightReserve = prefs.isClockEnabled() ? ThemeTokens.dp(this, 150) : ph;
+        bar.setPadding(ph, pv, rightReserve, pv);
 
         TextView title = new TextView(this);
         title.setText(i18n.appTitle());
         title.setTextColor(theme.textPrimary);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         bar.addView(title);
 
         connDot = new View(this);
-        int d = ThemeTokens.dp(this, 9);
+        int d = ThemeTokens.dp(this, 8);
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(d, d);
         dotLp.setMargins(ThemeTokens.dp(this, 8), 0, ThemeTokens.dp(this, 8), 0);
         bar.addView(connDot, dotLp);
 
         ramBadge = new TextView(this);
         ramBadge.setTextColor(theme.textSecondary);
-        ramBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        ramBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         bar.addView(ramBadge);
 
         ipBadge = new TextView(this);
         ipBadge.setTextColor(theme.textSecondary);
-        ipBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        ipBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ipLp.setMargins(ThemeTokens.dp(this, 10), 0, ThemeTokens.dp(this, 10), 0);
+        ipLp.setMargins(ThemeTokens.dp(this, 8), 0, ThemeTokens.dp(this, 8), 0);
         bar.addView(ipBadge, ipLp);
 
-        View spacer = new View(this);
-        bar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        bar.addView(makeTopPill(i18n.appStore(), new View.OnClickListener() {
+        firstTopBtn = makeTopPill(i18n.appStore(), new View.OnClickListener() {
             @Override public void onClick(View v) { DialogsHelper.showStoreDialog(LauncherActivity.this, i18n, bgExec); }
-        }));
+        });
+        bar.addView(firstTopBtn);
         bar.addView(makeTopPill(i18n.cleanRam(), new View.OnClickListener() {
             @Override public void onClick(View v) { runRamClean(); }
         }));
-        bar.addView(makeTopPill(i18n.inputs(), new View.OnClickListener() {
+        bar.addView(makeTopPill(i18n.inputsShort(), new View.OnClickListener() {
             @Override public void onClick(View v) { SourceInputHelper.openInputs(LauncherActivity.this, i18n); }
         }));
-        controlCenterBtn = makeTopPill(i18n.controlCenter(), new View.OnClickListener() {
+        bar.addView(makeTopPill(i18n.controlCenter(), new View.OnClickListener() {
             @Override public void onClick(View v) { toggleControlCenter(); }
-        });
-        bar.addView(controlCenterBtn);
+        }));
 
         clockBadge = new TextView(this);
         clockBadge.setTextColor(theme.textPrimary);
-        clockBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        clockBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        clockBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        clockBadge.setTypeface(Typeface.create("sans-serif-light", Typeface.BOLD));
         LinearLayout.LayoutParams clkLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clkLp.setMargins(ThemeTokens.dp(this, 10), 0, ThemeTokens.dp(this, 4), 0);
+        clkLp.setMargins(ThemeTokens.dp(this, 8), 0, ThemeTokens.dp(this, 4), 0);
         bar.addView(clockBadge, clkLp);
         return bar;
     }
 
     private TextView makeTopPill(String text, View.OnClickListener click) {
-        TextView tv = new TextView(this);
+        final TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(theme.textPrimary);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -283,38 +272,37 @@ public final class LauncherActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(ThemeTokens.dp(this, 4), 0, ThemeTokens.dp(this, 4), 0);
         tv.setLayoutParams(lp);
+        tv.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override public void onFocusChange(View v, boolean hasFocus) {
+                float s = hasFocus ? 1.05f : 1.0f;
+                v.animate().scaleX(s).scaleY(s).setDuration(100).start();
+            }
+        });
         tv.setOnClickListener(click);
         return tv;
     }
 
     private void startBackgroundServices() {
         if (prefs.isClockEnabled()) {
-            try { startService(new Intent(this, FloatingClockService.class)); }
-            catch (Throwable t) { DiagnosticLogger.log("ERROR", "Clock service start: " + t.getMessage()); }
+            try { startService(new Intent(this, FloatingClockService.class)); } catch (Throwable ignored) {}
         }
         if (prefs.isLanEnabled()) {
-            try { startService(new Intent(this, LanReceiverService.class)); }
-            catch (Throwable t) { DiagnosticLogger.log("ERROR", "LAN service start: " + t.getMessage()); }
+            try { startService(new Intent(this, LanReceiverService.class)); } catch (Throwable ignored) {}
         }
     }
 
     private void loadInstalledApps() {
         bgExec.execute(new Runnable() {
-            @Override
-            public void run() {
-                long t0 = System.currentTimeMillis();
+            @Override public void run() {
                 PackageManager pm = getPackageManager();
                 Intent intent = new Intent(Intent.ACTION_MAIN);
                 intent.addCategory(Intent.CATEGORY_LAUNCHER);
                 List<ResolveInfo> resolved = pm.queryIntentActivities(intent, 0);
-
                 List<String> pinnedOrder = prefs.getPinnedPackages();
                 Set<String> hidden = prefs.getHiddenPackages();
                 String self = getPackageName();
-
                 final List<AppInfo> pinned = new ArrayList<AppInfo>();
                 final List<AppInfo> all = new ArrayList<AppInfo>();
-
                 if (resolved != null) {
                     for (int i = 0; i < resolved.size(); i++) {
                         ResolveInfo ri = resolved.get(i);
@@ -328,19 +316,14 @@ public final class LauncherActivity extends Activity {
                         if (isPin) pinned.add(info);
                     }
                 }
-
                 Collections.sort(all, new Comparator<AppInfo>() {
-                    @Override
-                    public int compare(AppInfo a, AppInfo b) {
+                    @Override public int compare(AppInfo a, AppInfo b) {
                         if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
                         return a.label.compareToIgnoreCase(b.label);
                     }
                 });
-                DiagnosticLogger.logSlowOp("APPS", "loadInstalledApps", t0);
-
                 runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
+                    @Override public void run() {
                         gridAdapter.setItems(all);
                         DockAdapter.populateDock(LauncherActivity.this, dockRow, pinned,
                                 dockIconCache, theme, i18n, new DockAdapter.DockItemListener() {
@@ -363,27 +346,25 @@ public final class LauncherActivity extends Activity {
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(launch);
+                overridePendingTransition(R.anim.app_open_enter, R.anim.app_open_exit);
                 DiagnosticLogger.log("CLICK", "Launch " + app.packageName);
             }
         } catch (Throwable t) {
-            DiagnosticLogger.log("ERROR", "Launch failed " + app.packageName + ": " + t.getMessage());
             Toast.makeText(this, t.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
 
     private void runRamClean() {
         bgExec.execute(new Runnable() {
-            @Override
-            public void run() {
+            @Override public void run() {
                 final BackgroundBlockerAndCleaner.CleanResult r =
                         BackgroundBlockerAndCleaner.cleanNow(LauncherActivity.this);
                 runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
+                    @Override public void run() {
                         refreshStatusBadges();
                         String msg = i18n.isArabic()
-                                ? "تم تنظيف " + r.killedCount + " • الرام: " + r.freeBeforeMb + " ← " + r.freeAfterMb + " MB"
-                                : "Cleaned " + r.killedCount + " • RAM: " + r.freeBeforeMb + " -> " + r.freeAfterMb + " MB";
+                                ? "تم تنظيف " + r.killedCount + " • الرام: " + r.freeBeforeMb + " ← " + r.freeAfterMb + " / " + r.totalMb + " MB"
+                                : "Cleaned " + r.killedCount + " • RAM: " + r.freeBeforeMb + " -> " + r.freeAfterMb + " / " + r.totalMb + " MB";
                         Toast.makeText(LauncherActivity.this, msg, Toast.LENGTH_SHORT).show();
                     }
                 });
@@ -393,24 +374,32 @@ public final class LauncherActivity extends Activity {
 
     private void refreshStatusBadges() {
         int freeMb = BackgroundBlockerAndCleaner.getFreeRamMb(this);
+        int totalMb = BackgroundBlockerAndCleaner.getTotalRamMb(this);
         String ip = TokenUtil.getLocalIpv4();
-        ramBadge.setText(i18n.ramLabel(freeMb));
+        ramBadge.setText("RAM: " + freeMb + "/" + totalMb + "MB");
         ipBadge.setText(ip.length() == 0 ? i18n.noIp() : ip);
         int dotColor = LanReceiverService.hasRecentClient()
                 ? theme.statusGreen : (LanReceiverService.isRunning() ? theme.statusAmber : theme.statusRed);
-        connDot.setBackground(theme.roundedRect(dotColor, Color.TRANSPARENT, ThemeTokens.dp(this, 5), 0));
-        String pat = prefs.isClock24h() ? "HH:mm" : "hh:mm";
-        clockBadge.setText(new SimpleDateFormat(pat, Locale.US).format(new Date()));
+        connDot.setBackground(theme.roundedRect(dotColor, Color.TRANSPARENT, ThemeTokens.dp(this, 4), 0));
+
+        // Hide duplicate in-activity clock whenever FloatingClockService is active
+        boolean floatActive = FloatingClockService.isRunning();
+        clockBadge.setVisibility(floatActive ? View.GONE : View.VISIBLE);
+        if (!floatActive) {
+            String pat = prefs.isClock24h() ? "HH:mm" : "hh:mm";
+            clockBadge.setText(new SimpleDateFormat(pat, Locale.US).format(new Date()));
+        }
+        int ph = ThemeTokens.dp(this, 14);
+        int pv = ThemeTokens.dp(this, 8);
+        int rightReserve = (floatActive || prefs.isClockEnabled()) ? ThemeTokens.dp(this, 150) : ph;
+        topBar.setPadding(ph, pv, rightReserve, pv);
     }
 
-    private void toggleControlCenter() {
-        if (controlOverlay != null) {
-            rootFrame.removeView(controlOverlay);
-            controlOverlay = null;
-            return;
-        }
+    private void openControlCenter() {
+        if (controlOverlay != null) return;
         controlOverlay = ControlCenterOverlay.build(this, prefs, theme, i18n,
                 BackgroundBlockerAndCleaner.getFreeRamMb(this),
+                BackgroundBlockerAndCleaner.getTotalRamMb(this),
                 TokenUtil.getLocalIpv4(),
                 new ControlCenterOverlay.Actions() {
                     @Override public void onDismiss() { toggleControlCenter(); }
@@ -422,14 +411,36 @@ public final class LauncherActivity extends Activity {
                         Intent svc = new Intent(LauncherActivity.this, FloatingClockService.class);
                         if (next) startService(svc); else stopService(svc);
                         toggleControlCenter();
-                        toggleControlCenter();
+                        refreshStatusBadges();
+                        openControlCenter();
                     }
                     @Override public void onToggleClockFormat() {
                         prefs.setClock24h(!prefs.isClock24h());
-                        refreshStatusBadges();
                         if (prefs.isClockEnabled()) startService(new Intent(LauncherActivity.this, FloatingClockService.class));
                         toggleControlCenter();
+                        refreshStatusBadges();
+                        openControlCenter();
+                    }
+                    @Override public void onCycleClockLayer() {
+                        prefs.cycleClockOverlayLayer();
+                        if (prefs.isClockEnabled()) startService(new Intent(LauncherActivity.this, FloatingClockService.class));
                         toggleControlCenter();
+                        openControlCenter();
+                    }
+                    @Override public void onSleepNow() {
+                        toggleControlCenter();
+                        SleepAdminReceiver.lockNow(LauncherActivity.this, i18n);
+                    }
+                    @Override public void onSleepTimer() {
+                        new android.app.AlertDialog.Builder(LauncherActivity.this)
+                                .setTitle(i18n.sleepTimer())
+                                .setItems(new String[]{"15 min", "30 min", "60 min", "Cancel"},
+                                        new android.content.DialogInterface.OnClickListener() {
+                                            @Override public void onClick(android.content.DialogInterface d, int w) {
+                                                int[] mins = new int[]{15, 30, 60, 0};
+                                                SleepAdminReceiver.scheduleSleep(LauncherActivity.this, mins[w], i18n);
+                                            }
+                                        }).show();
                     }
                     @Override public void onOpenOverlaySettings() {
                         try {
@@ -437,9 +448,7 @@ public final class LauncherActivity extends Activity {
                                     ? new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))
                                     : new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
                             startActivity(i);
-                        } catch (Throwable t) {
-                            Toast.makeText(LauncherActivity.this, t.getMessage(), Toast.LENGTH_SHORT).show();
-                        }
+                        } catch (Throwable t) { Toast.makeText(LauncherActivity.this, t.getMessage(), Toast.LENGTH_SHORT).show(); }
                     }
                     @Override public void onToggleLanguage() {
                         prefs.setLang(prefs.isArabic() ? "en" : "ar");
@@ -468,8 +477,7 @@ public final class LauncherActivity extends Activity {
                     @Override public void onOpenFreezeManager() { DialogsHelper.showStockFreezeDialog(LauncherActivity.this, i18n); }
                     @Override public void onOpenDiagnostics() { DialogsHelper.showDiagnosticsDialog(LauncherActivity.this, i18n); }
                     @Override public void onRestoreHidden() {
-                        Set<String> hidden = prefs.getHiddenPackages();
-                        for (String p : hidden) prefs.setHidden(p, false);
+                        for (String p : prefs.getHiddenPackages()) prefs.setHidden(p, false);
                         loadInstalledApps();
                         Toast.makeText(LauncherActivity.this, i18n.showHidden(), Toast.LENGTH_SHORT).show();
                     }
@@ -478,10 +486,18 @@ public final class LauncherActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+    private void toggleControlCenter() {
+        if (controlOverlay != null) {
+            rootFrame.removeView(controlOverlay);
+            controlOverlay = null;
+        } else {
+            openControlCenter();
+        }
+    }
+
     private void registerReceivers() {
         remoteKeyReceiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
+            @Override public void onReceive(Context context, Intent intent) {
                 int code = intent.getIntExtra(RemoteKeyDispatcher.EXTRA_KEY_CODE, KeyEvent.KEYCODE_UNKNOWN);
                 if (code != KeyEvent.KEYCODE_UNKNOWN) {
                     dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
@@ -490,6 +506,11 @@ public final class LauncherActivity extends Activity {
             }
         };
         registerReceiver(remoteKeyReceiver, new IntentFilter(RemoteKeyDispatcher.ACTION_REMOTE_KEY));
+
+        openCcReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) { openControlCenter(); }
+        };
+        registerReceiver(openCcReceiver, new IntentFilter(RemoteKeyDispatcher.ACTION_OPEN_CONTROL_CENTER));
 
         timeTickReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) { refreshStatusBadges(); }
@@ -500,7 +521,14 @@ public final class LauncherActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
-            toggleControlCenter();
+            if (controlOverlay == null && appGrid != null && appGrid.hasFocus()
+                    && appGrid.getSelectedItemPosition() >= 0) {
+                AppInfo info = gridAdapter.getItem(appGrid.getSelectedItemPosition());
+                DialogsHelper.showAppMenu(this, info, prefs, i18n,
+                        new Runnable() { @Override public void run() { loadInstalledApps(); } });
+            } else {
+                toggleControlCenter();
+            }
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BACK && controlOverlay != null) {
@@ -513,6 +541,8 @@ public final class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        overridePendingTransition(R.anim.home_hold, R.anim.app_open_exit);
+        FloatingClockService.resumeAfterInstaller(this);
         refreshStatusBadges();
         bgExec.execute(new Runnable() {
             @Override public void run() { BackgroundBlockerAndCleaner.cleanNow(LauncherActivity.this); }
@@ -523,6 +553,7 @@ public final class LauncherActivity extends Activity {
     @Override
     protected void onDestroy() {
         try { if (remoteKeyReceiver != null) unregisterReceiver(remoteKeyReceiver); } catch (Throwable ignored) {}
+        try { if (openCcReceiver != null) unregisterReceiver(openCcReceiver); } catch (Throwable ignored) {}
         try { if (timeTickReceiver != null) unregisterReceiver(timeTickReceiver); } catch (Throwable ignored) {}
         if (gridIconCache != null) gridIconCache.evictAll();
         if (dockIconCache != null) dockIconCache.evictAll();

@@ -29,14 +29,19 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Zero-GMS LAN & Hotspot Receiver Service:
- * - UDP Discovery on port 47991 ("ASSER_LAUNCHER_DISCOVER|<sha256EmailToken>")
- * - Embedded HTTP JSON Server on port 47992 enforcing X-Account-Token (403 on mismatch)
+ * IPv4-first Zero-GMS LAN & Hotspot Receiver Service:
+ * - UDP Discovery :47991
+ * - HTTP JSON Server :47992 (/ping, /status, /apps, /launch, /launch-source,
+ *   /control-panel, /pointer, /cast, /push-apk, /dpad, /clock, /clean-ram)
  */
 public final class LanReceiverService extends Service {
     public static final int UDP_PORT = 47991;
     public static final int HTTP_PORT = 47992;
     private static final Charset UTF8 = Charset.forName("UTF-8");
+
+    static {
+        try { System.setProperty("java.net.preferIPv4Stack", "true"); } catch (Throwable ignored) {}
+    }
 
     private static volatile boolean running = false;
     private static volatile long lastClientTimeMs = 0L;
@@ -47,13 +52,8 @@ public final class LanReceiverService extends Service {
     private ExecutorService pool;
     private LauncherPrefs prefs;
 
-    public static boolean isRunning() {
-        return running;
-    }
-
-    public static boolean hasRecentClient() {
-        return System.currentTimeMillis() - lastClientTimeMs < 30000L;
-    }
+    public static boolean isRunning() { return running; }
+    public static boolean hasRecentClient() { return System.currentTimeMillis() - lastClientTimeMs < 30000L; }
 
     @Override
     public void onCreate() {
@@ -65,29 +65,16 @@ public final class LanReceiverService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!running && !stopRequested) {
-            startServers();
-        }
+        if (!running && !stopRequested) startServers();
         return START_STICKY;
     }
 
     private void startServers() {
         stopRequested = false;
         running = true;
-
-        pool.execute(new Runnable() {
-            @Override
-            public void run() {
-                runUdpDiscovery();
-            }
-        });
-        pool.execute(new Runnable() {
-            @Override
-            public void run() {
-                runHttpServer();
-            }
-        });
-        DiagnosticLogger.log("LAN", "Started UDP:" + UDP_PORT + " HTTP:" + HTTP_PORT);
+        pool.execute(new Runnable() { @Override public void run() { runUdpDiscovery(); } });
+        pool.execute(new Runnable() { @Override public void run() { runHttpServer(); } });
+        DiagnosticLogger.log("LAN", "Started IPv4 UDP:" + UDP_PORT + " HTTP:" + HTTP_PORT);
     }
 
     private void runUdpDiscovery() {
@@ -100,27 +87,18 @@ public final class LanReceiverService extends Service {
                 udpSocket.receive(pkt);
                 String msg = new String(pkt.getData(), 0, pkt.getLength(), UTF8).trim();
                 if (!msg.startsWith("ASSER_LAUNCHER_DISCOVER|")) continue;
-
                 String incomingToken = msg.substring("ASSER_LAUNCHER_DISCOVER|".length()).trim();
                 String expected = TokenUtil.sha256Email(prefs.getPairingEmail());
                 if (expected.length() == 0 || !TokenUtil.constantTimeEquals(expected, incomingToken)) {
-                    DiagnosticLogger.log("LAN", "UDP discover rejected (token mismatch) from "
-                            + pkt.getAddress().getHostAddress());
+                    DiagnosticLogger.log("LAN", "UDP discover rejected from " + pkt.getAddress().getHostAddress());
                     continue;
                 }
-
-                JSONObject reply = buildStatusJson();
-                byte[] outBytes = reply.toString().getBytes(UTF8);
-                DatagramPacket resp = new DatagramPacket(
-                        outBytes, outBytes.length, pkt.getAddress(), pkt.getPort());
-                udpSocket.send(resp);
+                byte[] outBytes = buildStatusJson().toString().getBytes(UTF8);
+                udpSocket.send(new DatagramPacket(outBytes, outBytes.length, pkt.getAddress(), pkt.getPort()));
                 lastClientTimeMs = System.currentTimeMillis();
-                DiagnosticLogger.log("LAN", "UDP discover replied to " + pkt.getAddress().getHostAddress());
             }
         } catch (Throwable t) {
-            if (!stopRequested) {
-                DiagnosticLogger.log("ERROR", "UDP loop error: " + t.getMessage());
-            }
+            if (!stopRequested) DiagnosticLogger.log("ERROR", "UDP loop error: " + t.getMessage());
         } finally {
             try { if (udpSocket != null) udpSocket.close(); } catch (Throwable ignored) {}
         }
@@ -131,17 +109,10 @@ public final class LanReceiverService extends Service {
             serverSocket = new ServerSocket(HTTP_PORT);
             while (!stopRequested) {
                 final Socket client = serverSocket.accept();
-                pool.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        handleHttpClient(client);
-                    }
-                });
+                pool.execute(new Runnable() { @Override public void run() { handleHttpClient(client); } });
             }
         } catch (Throwable t) {
-            if (!stopRequested) {
-                DiagnosticLogger.log("ERROR", "HTTP server error: " + t.getMessage());
-            }
+            if (!stopRequested) DiagnosticLogger.log("ERROR", "HTTP server error: " + t.getMessage());
         } finally {
             try { if (serverSocket != null) serverSocket.close(); } catch (Throwable ignored) {}
         }
@@ -154,10 +125,7 @@ public final class LanReceiverService extends Service {
             OutputStream out = socket.getOutputStream();
 
             String requestLine = readLine(in);
-            if (requestLine == null || requestLine.length() == 0) {
-                socket.close();
-                return;
-            }
+            if (requestLine == null || requestLine.length() == 0) return;
             String[] parts = requestLine.split(" ");
             String method = parts.length > 0 ? parts[0].toUpperCase() : "GET";
             String path = parts.length > 1 ? parts[1] : "/";
@@ -168,10 +136,7 @@ public final class LanReceiverService extends Service {
             String hLine;
             while ((hLine = readLine(in)) != null && hLine.length() > 0) {
                 int c = hLine.indexOf(':');
-                if (c > 0) {
-                    headers.put(hLine.substring(0, c).trim().toLowerCase(),
-                            hLine.substring(c + 1).trim());
-                }
+                if (c > 0) headers.put(hLine.substring(0, c).trim().toLowerCase(), hLine.substring(c + 1).trim());
             }
 
             long contentLength = 0L;
@@ -180,19 +145,15 @@ public final class LanReceiverService extends Service {
                 try { contentLength = Long.parseLong(cl); } catch (Throwable ignored) {}
             }
 
-            // Validate X-Account-Token on every endpoint
             String expectedToken = TokenUtil.sha256Email(prefs.getPairingEmail());
             String providedToken = headers.get("x-account-token");
             if (expectedToken.length() == 0) {
                 sendJson(out, 403, errorJson("Pairing email is not configured on TV"));
-                DiagnosticLogger.log("LAN", "403 " + method + " " + path + " (TV email unset)");
-                socket.close();
                 return;
             }
             if (!TokenUtil.constantTimeEquals(expectedToken, providedToken)) {
-                sendJson(out, 403, errorJson("X-Account-Token mismatch — check pairing email on both devices"));
+                sendJson(out, 403, errorJson("X-Account-Token mismatch — verify pairing email"));
                 DiagnosticLogger.log("LAN", "403 " + method + " " + path + " (token mismatch)");
-                socket.close();
                 return;
             }
 
@@ -200,7 +161,6 @@ public final class LanReceiverService extends Service {
 
             if ("POST".equals(method) && "/push-apk".equals(path)) {
                 handlePushApk(in, out, contentLength, headers.get("x-apk-name"));
-                socket.close();
                 return;
             }
 
@@ -211,25 +171,34 @@ public final class LanReceiverService extends Service {
             } else if ("/apps".equals(path)) {
                 sendJson(out, 200, buildAppsJson());
             } else if ("POST".equals(method) && "/launch".equals(path)) {
-                JSONObject req = new JSONObject(body);
-                String pkg = req.optString("packageName", "");
+                String pkg = new JSONObject(body).optString("packageName", "");
                 Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
                 if (launch != null) {
                     launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(launch);
-                    DiagnosticLogger.log("LAN", "Launched app: " + pkg);
+                    DiagnosticLogger.log("LAN", "Launched " + pkg);
                     sendJson(out, 200, okJson("launched", pkg));
                 } else {
                     sendJson(out, 404, errorJson("App not found: " + pkg));
                 }
+            } else if ("POST".equals(method) && "/launch-source".equals(path)) {
+                boolean ok = SourceInputHelper.openInputs(this, new I18n(prefs.isArabic()));
+                JSONObject r = new JSONObject();
+                r.put("ok", ok);
+                r.put("stockPackage", SourceInputHelper.findStockHomeOrTvPackage(this));
+                sendJson(out, 200, r);
+            } else if ("POST".equals(method) && "/control-panel".equals(path)) {
+                Intent openCc = new Intent(RemoteKeyDispatcher.ACTION_OPEN_CONTROL_CENTER);
+                openCc.setPackage(getPackageName());
+                sendBroadcast(openCc);
+                sendJson(out, 200, okJson("panel", "control_center"));
+            } else if ("POST".equals(method) && "/pointer".equals(path)) {
+                handlePointer(body, out);
             } else if ("POST".equals(method) && "/cast".equals(path)) {
                 handleCast(body, out);
             } else if ("POST".equals(method) && "/dpad".equals(path)) {
-                JSONObject req = new JSONObject(body);
-                String key = req.optString("key", "");
-                JSONObject res = RemoteKeyDispatcher.dispatch(this, key);
-                int status = res.optBoolean("dispatched", false) ? 200 : 422;
-                sendJson(out, status, res);
+                JSONObject res = RemoteKeyDispatcher.dispatch(this, new JSONObject(body).optString("key", ""));
+                sendJson(out, res.optBoolean("dispatched", false) ? 200 : 422, res);
             } else if ("POST".equals(method) && "/clock".equals(path)) {
                 JSONObject req = new JSONObject(body);
                 boolean enable = req.has("enabled") ? req.optBoolean("enabled") : !prefs.isClockEnabled();
@@ -239,7 +208,7 @@ public final class LanReceiverService extends Service {
                 JSONObject resp = new JSONObject();
                 resp.put("ok", true);
                 resp.put("clockEnabled", enable);
-                resp.put("overlayAllowed", FloatingClockService.canDrawOverlay(this));
+                resp.put("overlayType", FloatingClockService.getActiveType());
                 sendJson(out, 200, resp);
             } else if ("POST".equals(method) && "/clean-ram".equals(path)) {
                 BackgroundBlockerAndCleaner.CleanResult r = BackgroundBlockerAndCleaner.cleanNow(this);
@@ -248,6 +217,7 @@ public final class LanReceiverService extends Service {
                 resp.put("killed", r.killedCount);
                 resp.put("freeBeforeMb", r.freeBeforeMb);
                 resp.put("freeAfterMb", r.freeAfterMb);
+                resp.put("totalMb", r.totalMb);
                 sendJson(out, 200, resp);
             } else {
                 sendJson(out, 404, errorJson("Unknown endpoint: " + path));
@@ -259,41 +229,57 @@ public final class LanReceiverService extends Service {
         }
     }
 
+    private void handlePointer(String body, OutputStream out) throws Exception {
+        JSONObject req = new JSONObject(body);
+        String action = req.optString("action", "move");
+        if ("move".equals(action)) {
+            float dx = (float) req.optDouble("dx", 0.0);
+            float dy = (float) req.optDouble("dy", 0.0);
+            FloatingCursorService.moveBy(this, dx, dy);
+            sendJson(out, 200, okJson("action", "move"));
+        } else if ("tap".equals(action) || "long_press".equals(action)) {
+            RemoteKeyDispatcher.dispatch(this, "ok");
+            sendJson(out, 200, okJson("action", action));
+        } else if ("scroll".equals(action)) {
+            float dy = (float) req.optDouble("dy", 0.0);
+            RemoteKeyDispatcher.dispatch(this, dy < 0 ? "up" : "down");
+            sendJson(out, 200, okJson("action", "scroll"));
+        } else if ("hide".equals(action)) {
+            FloatingCursorService.hide(this);
+            sendJson(out, 200, okJson("action", "hide"));
+        } else {
+            sendJson(out, 400, errorJson("Unknown pointer action: " + action));
+        }
+    }
+
     private void handleCast(String body, OutputStream out) throws Exception {
         JSONObject req = new JSONObject(body);
         String url = req.optString("url", "").trim();
         String title = req.optString("title", "Cast");
         String mode = req.optString("mode", "auto");
-        if (url.length() == 0) {
-            sendJson(out, 400, errorJson("Empty URL"));
-            return;
-        }
+        if (url.length() == 0) { sendJson(out, 400, errorJson("Empty URL")); return; }
         String low = url.toLowerCase();
         boolean isDirectVideo = "video".equals(mode)
                 || low.endsWith(".mp4") || low.contains(".mp4?")
                 || low.endsWith(".m3u8") || low.contains(".m3u8?")
                 || low.endsWith(".mkv") || low.endsWith(".webm");
-
         if (isDirectVideo) {
             Intent player = new Intent(this, CastPlayerActivity.class);
             player.putExtra("url", url);
             player.putExtra("title", title);
             player.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(player);
-            DiagnosticLogger.log("CAST", "Opened built-in player for: " + url);
             sendJson(out, 200, okJson("mode", "player"));
         } else {
             Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
             view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(view);
-            DiagnosticLogger.log("CAST", "Opened ACTION_VIEW for: " + url);
             sendJson(out, 200, okJson("mode", "view"));
         }
     }
 
     private void handlePushApk(InputStream in, OutputStream out, long contentLength, String nameHeader) throws Exception {
-        File dir = getExternalCacheDir();
-        if (dir == null) dir = getCacheDir();
+        File dir = GitHubAppStore.getInstallStagingDir(this);
         String safe = (nameHeader == null || nameHeader.length() == 0)
                 ? "pushed_app.apk" : nameHeader.replaceAll("[^a-zA-Z0-9._-]", "_");
         if (!safe.endsWith(".apk")) safe += ".apk";
@@ -305,8 +291,7 @@ public final class LanReceiverService extends Service {
         long remaining = contentLength > 0 ? contentLength : Long.MAX_VALUE;
         long received = 0;
         while (remaining > 0) {
-            int toRead = (int) Math.min(buf.length, remaining);
-            int n = in.read(buf, 0, toRead);
+            int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
             if (n == -1) break;
             fos.write(buf, 0, n);
             received += n;
@@ -314,18 +299,21 @@ public final class LanReceiverService extends Service {
         }
         fos.flush();
         fos.close();
+        outFile.setReadable(true, false);
 
-        DiagnosticLogger.log("LAN", "Received pushed APK " + safe + " (" + (received / 1024L) + " KB)");
-        if (received > 1024L) {
-            GitHubAppStore.installApk(this, outFile);
-            JSONObject resp = new JSONObject();
-            resp.put("ok", true);
-            resp.put("bytes", received);
-            resp.put("file", safe);
-            sendJson(out, 200, resp);
-        } else {
-            sendJson(out, 400, errorJson("Empty APK payload"));
+        if (!GitHubAppStore.isValidApkZip(outFile)) {
+            DiagnosticLogger.log("ERROR", "Push rejected: invalid APK ZIP (" + received + " bytes)");
+            sendJson(out, 400, errorJson("Invalid APK file (missing PK ZIP header)"));
+            return;
         }
+
+        DiagnosticLogger.log("LAN", "Received APK " + outFile.getAbsolutePath() + " (" + received + " bytes)");
+        GitHubAppStore.installApk(this, outFile);
+        JSONObject resp = new JSONObject();
+        resp.put("ok", true);
+        resp.put("bytes", received);
+        resp.put("path", outFile.getAbsolutePath());
+        sendJson(out, 200, resp);
     }
 
     private JSONObject buildStatusJson() throws Exception {
@@ -336,6 +324,7 @@ public final class LanReceiverService extends Service {
         o.put("ip", TokenUtil.getLocalIpv4());
         o.put("port", HTTP_PORT);
         o.put("freeRamMb", BackgroundBlockerAndCleaner.getFreeRamMb(this));
+        o.put("totalRamMb", BackgroundBlockerAndCleaner.getTotalRamMb(this));
         o.put("clockEnabled", prefs.isClockEnabled());
         o.put("clockRunning", FloatingClockService.isRunning());
         o.put("accessibilityEnabled", RemoteAccessibilityService.isConnected());
@@ -363,29 +352,22 @@ public final class LanReceiverService extends Service {
         return root;
     }
 
-    private static JSONObject okJson(String key, String value) throws Exception {
-        JSONObject o = new JSONObject();
-        o.put("ok", true);
-        o.put(key, value);
-        return o;
+    private static JSONObject okJson(String k, String v) throws Exception {
+        JSONObject o = new JSONObject(); o.put("ok", true); o.put(k, v); return o;
     }
 
     private static JSONObject errorJson(String message) {
         JSONObject o = new JSONObject();
-        try {
-            o.put("ok", false);
-            o.put("error", message);
-        } catch (Throwable ignored) {}
+        try { o.put("ok", false); o.put("error", message); } catch (Throwable ignored) {}
         return o;
     }
 
     private static void sendJson(OutputStream out, int code, JSONObject body) throws Exception {
         byte[] bytes = body.toString().getBytes(UTF8);
-        String reason = (code == 200) ? "OK" : (code == 403 ? "Forbidden" : "Error");
+        String reason = code == 200 ? "OK" : (code == 403 ? "Forbidden" : "Error");
         String header = "HTTP/1.1 " + code + " " + reason + "\r\n"
                 + "Content-Type: application/json; charset=utf-8\r\n"
-                + "Content-Length: " + bytes.length + "\r\n"
-                + "Connection: close\r\n\r\n";
+                + "Content-Length: " + bytes.length + "\r\nConnection: close\r\n\r\n";
         out.write(header.getBytes(UTF8));
         out.write(bytes);
         out.flush();
@@ -399,8 +381,7 @@ public final class LanReceiverService extends Service {
             if (b != '\r') bos.write(b);
             if (bos.size() > 4096) break;
         }
-        if (b == -1 && bos.size() == 0) return null;
-        return new String(bos.toByteArray(), UTF8);
+        return (b == -1 && bos.size() == 0) ? null : new String(bos.toByteArray(), UTF8);
     }
 
     private static String readBody(InputStream in, int length) throws Exception {
@@ -417,16 +398,12 @@ public final class LanReceiverService extends Service {
 
     @Override
     public void onDestroy() {
-        stopRequested = true;
-        running = false;
+        stopRequested = true; running = false;
         try { if (serverSocket != null) serverSocket.close(); } catch (Throwable ignored) {}
         try { if (udpSocket != null) udpSocket.close(); } catch (Throwable ignored) {}
         if (pool != null) pool.shutdownNow();
         super.onDestroy();
     }
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    @Override public IBinder onBind(Intent intent) { return null; }
 }

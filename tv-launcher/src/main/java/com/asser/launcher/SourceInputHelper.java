@@ -1,16 +1,24 @@
 package com.asser.launcher;
 
+import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.widget.Toast;
 
+import java.util.List;
+
 /**
- * Resolves TV Source/Input switching on CVTE_MSD338, MStar, and Android TV boards
- * with clear diagnostic logging and graceful fallback picker (never a silent no-op).
+ * One-tap Source / Stock TV launcher resolver for CVTE_MSD338, MStar, and Android TV boards.
+ * Launches the detected stock CVTE TV/Home package directly so the user can switch HDMI/AV
+ * in one tap without pressing Home repeatedly.
  */
 public final class SourceInputHelper {
     private static final String[][] CANDIDATE_COMPONENTS = new String[][]{
@@ -32,67 +40,125 @@ public final class SourceInputHelper {
     private SourceInputHelper() {
     }
 
+    public static String findStockHomeOrTvPackage(Context ctx) {
+        String self = ctx.getPackageName();
+        PackageManager pm = ctx.getPackageManager();
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            List<ResolveInfo> homes = pm.queryIntentActivities(home, 0);
+            if (homes != null) {
+                for (int i = 0; i < homes.size(); i++) {
+                    String p = homes.get(i).activityInfo.packageName;
+                    if (p != null && !p.equals(self) && !"android".equals(p)) {
+                        return p;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            List<android.content.pm.ApplicationInfo> apps = pm.getInstalledApplications(0);
+            for (int i = 0; i < apps.size(); i++) {
+                String p = apps.get(i).packageName;
+                if (p == null || p.equals(self)) continue;
+                String low = p.toLowerCase();
+                if (low.startsWith("com.cvte.tv") || low.startsWith("com.mstar.tv")) {
+                    if (pm.getLaunchIntentForPackage(p) != null) return p;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
     public static boolean openInputs(final Context ctx, final I18n i18n) {
-        DiagnosticLogger.log("SOURCE", "Attempting TV Source/Input intents...");
+        DiagnosticLogger.log("SOURCE", "Attempting one-tap Source/Stock TV launch...");
+        PackageManager pm = ctx.getPackageManager();
 
         for (int i = 0; i < CANDIDATE_ACTIONS.length; i++) {
-            String action = CANDIDATE_ACTIONS[i];
             try {
-                Intent it = new Intent(action);
+                Intent it = new Intent(CANDIDATE_ACTIONS[i]);
                 it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (it.resolveActivity(ctx.getPackageManager()) != null) {
+                if (it.resolveActivity(pm) != null) {
                     ctx.startActivity(it);
-                    DiagnosticLogger.log("SOURCE", "Opened action: " + action);
+                    DiagnosticLogger.log("SOURCE", "Opened action: " + CANDIDATE_ACTIONS[i]);
                     return true;
                 }
             } catch (Throwable t) {
-                DiagnosticLogger.log("SOURCE", "Action failed " + action + ": " + t.getMessage());
+                DiagnosticLogger.log("SOURCE", "Action failed: " + t.getMessage());
             }
         }
 
         for (int i = 0; i < CANDIDATE_COMPONENTS.length; i++) {
-            String pkg = CANDIDATE_COMPONENTS[i][0];
-            String cls = CANDIDATE_COMPONENTS[i][1];
             try {
                 Intent it = new Intent();
-                it.setComponent(new ComponentName(pkg, cls));
+                it.setComponent(new ComponentName(CANDIDATE_COMPONENTS[i][0], CANDIDATE_COMPONENTS[i][1]));
                 it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (it.resolveActivity(ctx.getPackageManager()) != null) {
+                if (it.resolveActivity(pm) != null) {
                     ctx.startActivity(it);
-                    DiagnosticLogger.log("SOURCE", "Opened component: " + pkg + "/" + cls);
+                    DiagnosticLogger.log("SOURCE", "Opened component: " + CANDIDATE_COMPONENTS[i][0]);
                     return true;
                 }
             } catch (Throwable t) {
-                DiagnosticLogger.log("SOURCE", "Component failed " + pkg + ": " + t.getMessage());
+                DiagnosticLogger.log("SOURCE", "Component failed: " + t.getMessage());
             }
         }
 
-        // Launch stock TV launcher fallback selector if board embeds source list inside home
-        DiagnosticLogger.log("SOURCE", "No direct source intent matched; showing fallback dialog");
+        // One-tap fallback: directly open the detected stock CVTE/MStar TV or Home package
+        String stockPkg = findStockHomeOrTvPackage(ctx);
+        if (stockPkg.length() > 0) {
+            try {
+                Intent launch = pm.getLaunchIntentForPackage(stockPkg);
+                if (launch == null) {
+                    launch = new Intent(Intent.ACTION_MAIN);
+                    launch.addCategory(Intent.CATEGORY_HOME);
+                    launch.setPackage(stockPkg);
+                }
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(launch);
+                DiagnosticLogger.log("SOURCE", "Launched stock TV/Home package: " + stockPkg);
+                return true;
+            } catch (Throwable t) {
+                DiagnosticLogger.log("SOURCE", "Stock package launch failed: " + t.getMessage());
+            }
+        }
+
         showFallbackDialog(ctx, i18n);
         return false;
     }
 
-    public static void openSpecificSource(Context ctx, String sourceName, I18n i18n) {
-        DiagnosticLogger.log("SOURCE", "Requested input: " + sourceName);
-        if (!openInputs(ctx, i18n)) {
-            String msg = i18n.isArabic()
-                    ? "استخدم زر SOURCE في ريموت JAC للتبديل إلى " + sourceName
-                    : "Press SOURCE on the JAC remote to switch to " + sourceName;
-            Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show();
-        }
-    }
-
     private static void showFallbackDialog(final Context ctx, final I18n i18n) {
+        final String hint = i18n.isArabic()
+                ? "اضغط زر SOURCE على ريموت التلفاز لاختيار ATV / AV / HDMI"
+                : "Press SOURCE on your TV remote for ATV / AV / HDMI";
+
+        if (!(ctx instanceof Activity) || ((Activity) ctx).isFinishing()) {
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Toast.makeText(ctx.getApplicationContext(), hint, Toast.LENGTH_LONG).show();
+                    } catch (Throwable ignored) {}
+                }
+            });
+            try {
+                Intent s = new Intent(Settings.ACTION_SETTINGS);
+                s.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(s);
+            } catch (Throwable t) {
+                DiagnosticLogger.log("ERROR", "Service settings fallback failed: " + t.getMessage());
+            }
+            return;
+        }
+
         String title = i18n.isArabic() ? "مداخل التلفاز (Source)" : "TV Inputs (Source)";
         String[] options = i18n.isArabic()
                 ? new String[]{
-                    "استخدم زر SOURCE الفعلي في ريموت JAC (موصى به لـ CVTE_MSD338)",
+                    "استخدم زر SOURCE الفعلي في ريموت JAC (موصى به)",
                     "فتح إعدادات التلفاز / النظام",
                     "فتح إعدادات الشاشة (Display)"
                 }
                 : new String[]{
-                    "Use physical SOURCE button on JAC remote (recommended for CVTE_MSD338)",
+                    "Use physical SOURCE button on JAC remote",
                     "Open System Settings",
                     "Open Display Settings"
                 };
@@ -107,18 +173,12 @@ public final class SourceInputHelper {
                                 Intent s = new Intent(Settings.ACTION_SETTINGS);
                                 s.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                                 ctx.startActivity(s);
-                                DiagnosticLogger.log("SOURCE", "Opened System Settings fallback");
                             } else if (which == 2) {
                                 Intent d = new Intent(Settings.ACTION_DISPLAY_SETTINGS);
                                 d.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                                 ctx.startActivity(d);
-                                DiagnosticLogger.log("SOURCE", "Opened Display Settings fallback");
                             } else {
-                                Toast.makeText(ctx,
-                                        i18n.isArabic()
-                                                ? "اضغط زر SOURCE على ريموت التلفاز لاختيار ATV / AV / HDMI"
-                                                : "Press SOURCE on your TV remote for ATV / AV / HDMI",
-                                        Toast.LENGTH_LONG).show();
+                                Toast.makeText(ctx, hint, Toast.LENGTH_LONG).show();
                             }
                         } catch (Throwable t) {
                             DiagnosticLogger.log("ERROR", "Settings fallback failed: " + t.getMessage());

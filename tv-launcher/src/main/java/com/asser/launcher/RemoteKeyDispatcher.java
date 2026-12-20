@@ -9,11 +9,12 @@ import android.view.KeyEvent;
 import org.json.JSONObject;
 
 /**
- * Dispatches remote /dpad commands reliably and returns structured JSON status
- * ({ dispatched, method, error }) so the phone UI displays real execution results.
+ * Dispatches remote /dpad commands with KitKat-safe toggle mute (saving/restoring
+ * STREAM_MUSIC volume in SharedPreferences) and structured JSON status responses.
  */
 public final class RemoteKeyDispatcher {
     public static final String ACTION_REMOTE_KEY = "com.asser.launcher.ACTION_REMOTE_KEY";
+    public static final String ACTION_OPEN_CONTROL_CENTER = "com.asser.launcher.ACTION_OPEN_CC";
     public static final String EXTRA_KEY_CODE = "key_code";
 
     private RemoteKeyDispatcher() {
@@ -29,16 +30,12 @@ public final class RemoteKeyDispatcher {
                     if ("volume_up".equals(k)) {
                         am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                                 AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
+                        new LauncherPrefs(ctx).setMuteState(false, -1);
                     } else if ("volume_down".equals(k)) {
                         am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                                 AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
                     } else {
-                        if (android.os.Build.VERSION.SDK_INT >= 23) {
-                            am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
-                                    AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI);
-                        } else {
-                            am.setStreamMute(AudioManager.STREAM_MUSIC, true);
-                        }
+                        toggleMuteSafe(ctx, am, res);
                     }
                     res.put("dispatched", true);
                     res.put("method", "audio_manager");
@@ -53,8 +50,6 @@ public final class RemoteKeyDispatcher {
                     boolean ok = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
                     res.put("dispatched", ok);
                     res.put("method", "accessibility_home");
-                    if (!ok) res.put("error", "GLOBAL_ACTION_HOME returned false");
-                    DiagnosticLogger.log("DPAD", "HOME via accessibility ok=" + ok);
                     return res;
                 }
                 Intent home = new Intent(ctx, LauncherActivity.class);
@@ -62,7 +57,6 @@ public final class RemoteKeyDispatcher {
                 ctx.startActivity(home);
                 res.put("dispatched", true);
                 res.put("method", "intent_home");
-                DiagnosticLogger.log("DPAD", "HOME via LauncherActivity intent");
                 return res;
             }
 
@@ -75,23 +69,18 @@ public final class RemoteKeyDispatcher {
                     boolean ok = svc.performGlobalAction(action);
                     res.put("dispatched", ok);
                     res.put("method", "accessibility_" + k);
-                    if (!ok) res.put("error", "Global action returned false");
-                    DiagnosticLogger.log("DPAD", k + " via accessibility ok=" + ok);
                     return res;
                 }
-                // Try in-launcher local dispatch for BACK when Accessibility is off
                 if ("back".equals(k)) {
                     sendLocalKey(ctx, KeyEvent.KEYCODE_BACK);
                     res.put("dispatched", true);
                     res.put("method", "local_broadcast_accessibility_off");
                     res.put("warning", "Accessibility disabled — works inside AsserLauncher only");
-                    DiagnosticLogger.log("DPAD", "BACK local broadcast (Accessibility OFF)");
                     return res;
                 }
                 res.put("dispatched", false);
                 res.put("method", "accessibility_required");
                 res.put("error", "Enable Asser Remote Keys in TV Accessibility settings");
-                DiagnosticLogger.log("DPAD", "FAILED " + k + ": Accessibility disabled");
                 return res;
             }
 
@@ -100,15 +89,13 @@ public final class RemoteKeyDispatcher {
                 res.put("dispatched", false);
                 res.put("method", "unknown");
                 res.put("error", "Unknown key: " + k);
-                DiagnosticLogger.log("DPAD", "Unknown key: " + k);
                 return res;
             }
-
             sendLocalKey(ctx, keyCode);
             res.put("dispatched", true);
             res.put("method", RemoteAccessibilityService.isConnected()
                     ? "local_broadcast_active" : "local_broadcast_launcher_only");
-            DiagnosticLogger.log("DPAD", "Key " + k + " dispatched via local broadcast");
+            DiagnosticLogger.log("DPAD", "Key " + k + " dispatched");
             return res;
         } catch (Throwable t) {
             try {
@@ -118,6 +105,28 @@ public final class RemoteKeyDispatcher {
             } catch (Throwable ignored) {}
             DiagnosticLogger.log("ERROR", "DPAD exception for " + k + ": " + t.getMessage());
             return res;
+        }
+    }
+
+    /** KitKat-safe toggle mute storing/restoring STREAM_MUSIC volume in SharedPreferences. */
+    private static void toggleMuteSafe(Context ctx, AudioManager am, JSONObject res) throws Exception {
+        LauncherPrefs lp = new LauncherPrefs(ctx);
+        int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+        boolean isMuted = lp.isMusicMuted() || current == 0;
+        if (!isMuted) {
+            lp.setMuteState(true, current);
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, AudioManager.FLAG_SHOW_UI);
+            res.put("muted", true);
+            res.put("savedVolume", current);
+        } else {
+            int restore = lp.getSavedMusicVolume();
+            if (restore <= 0) {
+                restore = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) / 3);
+            }
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, restore, AudioManager.FLAG_SHOW_UI);
+            lp.setMuteState(false, -1);
+            res.put("muted", false);
+            res.put("restoredVolume", restore);
         }
     }
 

@@ -17,12 +17,16 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Fetches store/apps.json on the modern phone (reliable TLS), downloads selected APKs
- * or reads a local SAF URI, and pushes raw APK bytes over LAN HTTP to POST /push-apk on the TV.
+ * IPv4-first Phone-Proxied Store & LAN APK Pusher following HTTP 301/302/303/307/308
+ * cross-host redirects cleanly so KitKat TVs never fail modern GitHub TLS handshakes.
  */
 public final class ApkPusher {
     public static final String STORE_URL =
             "https://raw.githubusercontent.com/savant47/asser-launcher/main/store/apps.json";
+
+    static {
+        try { System.setProperty("java.net.preferIPv4Stack", "true"); } catch (Throwable ignored) {}
+    }
 
     public static final class StoreEntry {
         public final String name;
@@ -41,13 +45,32 @@ public final class ApkPusher {
     private ApkPusher() {
     }
 
+    private static HttpURLConnection openWithRedirects(String urlStr, int readTimeoutMs) throws Exception {
+        String current = urlStr;
+        for (int hop = 0; hop < 6; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", "AsserRemote/" + BuildConfig.VERSION_NAME);
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.length() == 0) throw new Exception("Empty redirect");
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new Exception("Too many redirects");
+    }
+
     public static List<StoreEntry> fetchStoreCatalog() {
         List<StoreEntry> out = new ArrayList<StoreEntry>();
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(STORE_URL).openConnection();
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(15000);
+            conn = openWithRedirects(STORE_URL, 15000);
             if (conn.getResponseCode() == 200) {
                 BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
                 StringBuilder sb = new StringBuilder();
@@ -73,8 +96,13 @@ public final class ApkPusher {
             if (conn != null) conn.disconnect();
         }
         if (out.isEmpty()) {
-            out.add(new StoreEntry("F-Droid Classic", "org.fdroid.fdroid", 11.4, "https://f-droid.org/F-Droid.apk"));
-            out.add(new StoreEntry("AsserLauncher TV", "com.asser.launcher", 0.4,
+            out.add(new StoreEntry("F-Droid Classic (KitKat)", "org.fdroid.fdroid", 10.6,
+                    "https://f-droid.org/repo/org.fdroid.fdroid_1019050.apk"));
+            out.add(new StoreEntry("SmartTube Stable (armeabi-v7a)", "com.teamsmart.videomanager.tv", 17.8,
+                    "https://github.com/yuliskov/SmartTube/releases/download/32.99s/SmartTube_stable_32.99_armeabi-v7a.apk"));
+            out.add(new StoreEntry("Amaze File Manager", "com.amaze.filemanager", 10.2,
+                    "https://github.com/TeamAmaze/AmazeFileManager/releases/download/v3.11.5/app-fdroid-release.apk"));
+            out.add(new StoreEntry("AsserLauncher TV", "com.asser.launcher", 0.9,
                     "https://github.com/savant47/asser-launcher/releases/latest/download/AsserLauncher-TV-latest.apk"));
         }
         return out;
@@ -84,16 +112,12 @@ public final class ApkPusher {
         HttpURLConnection dl = null;
         HttpURLConnection up = null;
         try {
-            dl = (HttpURLConnection) new URL(apkUrl).openConnection();
-            dl.setConnectTimeout(12000);
-            dl.setReadTimeout(30000);
-            dl.setInstanceFollowRedirects(true);
+            dl = openWithRedirects(apkUrl, 30000);
             int dlCode = dl.getResponseCode();
             if (dlCode >= 400) return "Download HTTP " + dlCode;
 
             long contentLen = dl.getContentLength();
             InputStream in = new BufferedInputStream(dl.getInputStream());
-
             up = openUploadConnection(tvIp, token, fileName, contentLen);
             long sent = pipeStream(in, up.getOutputStream());
             in.close();

@@ -26,6 +26,10 @@ public final class TvDiscoveryClient {
     public static final int HTTP_PORT = 47992;
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
+    static {
+        try { System.setProperty("java.net.preferIPv4Stack", "true"); } catch (Throwable ignored) {}
+    }
+
     public static final class DiscoveredTv {
         public final String name;
         public final String ip;

@@ -2,5 +2,7 @@
 <resources>
     <string name="app_name">AsserLauncher</string>
     <string name="accessibility_service_label">Asser Remote Keys</string>
-    <string name="accessibility_service_desc">Enables Back, Home, and Recents buttons from Asser Remote over local Wi-Fi.</string>
+    <string name="accessibility_service_desc">Enables Back, Home, Recents, and touch actions from Asser Remote over local Wi-Fi.</string>
+    <string name="sleep_admin_label">Asser Sleep Lock</string>
+    <string name="sleep_admin_desc">Allows optional one-tap screen lock and sleep timer from the Control Center.</string>
 </resources>

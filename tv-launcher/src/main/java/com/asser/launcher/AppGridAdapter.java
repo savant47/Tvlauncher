@@ -17,8 +17,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Virtualized ViewHolder adapter for the TV app grid using downscaled IconCache
- * and zero-reflow theme-safe card styling.
+ * Uniform tvOS-style 16:9 frosted-glass app card adapter.
+ * Centers legacy square app icons inside subtle tinted cards with 1.06x focus scale.
  */
 public final class AppGridAdapter extends BaseAdapter {
     private final Context context;
@@ -54,19 +54,13 @@ public final class AppGridAdapter extends BaseAdapter {
     }
 
     @Override
-    public int getCount() {
-        return items.size();
-    }
+    public int getCount() { return items.size(); }
 
     @Override
-    public AppInfo getItem(int position) {
-        return items.get(position);
-    }
+    public AppInfo getItem(int position) { return items.get(position); }
 
     @Override
-    public long getItemId(int position) {
-        return position;
-    }
+    public long getItemId(int position) { return position; }
 
     @Override
     public View getView(int position, View convertView, ViewGroup parent) {
@@ -75,8 +69,10 @@ public final class AppGridAdapter extends BaseAdapter {
             LinearLayout card = new LinearLayout(context);
             card.setOrientation(LinearLayout.VERTICAL);
             card.setGravity(Gravity.CENTER);
-            int pad = ThemeTokens.dp(context, 10);
-            card.setPadding(pad, pad, pad, pad);
+            int ph = ThemeTokens.dp(context, 10);
+            int pv = ThemeTokens.dp(context, 8);
+            card.setPadding(ph, pv, ph, pv);
+            // Uniform 16:9 TV card proportions (~192x108dp on 1280x720 4-column grid)
             card.setLayoutParams(new AbsListView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ThemeTokens.dp(context, 108)));
 
@@ -105,13 +101,17 @@ public final class AppGridAdapter extends BaseAdapter {
         AppInfo info = items.get(position);
         boolean isFocused = (position == selectedPos) && parent.hasFocus();
         int r = ThemeTokens.dp(context, 14);
-        int sw = Math.max(2, ThemeTokens.dp(context, 2));
+        int sw = isFocused ? Math.max(2, ThemeTokens.dp(context, 2)) : Math.max(1, ThemeTokens.dp(context, 1));
+        int fill = isFocused ? theme.bgCardFocused : IconCache.tintForPackage(info.packageName, theme.dark);
         h.card.setBackground(theme.roundedRect(
-                isFocused ? theme.bgCardFocused : theme.bgCard,
-                isFocused ? theme.strokeFocus : theme.strokeSubtle,
-                r, sw));
+                fill, isFocused ? theme.strokeFocus : theme.strokeSubtle, r, sw));
         h.label.setTextColor(isFocused ? theme.textPrimary : theme.textSecondary);
         h.label.setText(info.pinned ? ("\u2605 " + info.label) : info.label);
+
+        float targetScale = isFocused ? 1.06f : 1.0f;
+        if (Math.abs(h.card.getScaleX() - targetScale) > 0.005f) {
+            h.card.animate().scaleX(targetScale).scaleY(targetScale).setDuration(110).start();
+        }
 
         Bitmap bmp = iconCache.get(info.packageName);
         if (bmp != null) {

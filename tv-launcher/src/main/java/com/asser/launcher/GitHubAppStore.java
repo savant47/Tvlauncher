@@ -2,8 +2,11 @@ package com.asser.launcher;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -11,6 +14,7 @@ import org.json.JSONObject;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -22,14 +26,21 @@ import java.util.List;
 import javax.net.ssl.HttpsURLConnection;
 
 /**
- * Lightweight GitHub App Store + F-Droid Classic bootstrap + KitKat TLS 1.2 APK downloader
- * + GitHub Releases self-updater for savant47/asser-launcher.
+ * KitKat-safe GitHub App Store + APK installer:
+ * - IPv4-first networking + TLS 1.2 socket patch on API <= 21
+ * - Follows HTTP 301/302/307/308 cross-host redirects
+ * - World-readable APK staging + PK\x03\x04 ZIP magic check + PackageInfo logging
+ * - Auto-pauses FloatingClockService before ACTION_VIEW so type=2003 never blocks installs
  */
 public final class GitHubAppStore {
     public static final String STORE_URL =
             "https://raw.githubusercontent.com/savant47/asser-launcher/main/store/apps.json";
     public static final String RELEASES_API =
             "https://api.github.com/repos/savant47/asser-launcher/releases/latest";
+
+    static {
+        try { System.setProperty("java.net.preferIPv4Stack", "true"); } catch (Throwable ignored) {}
+    }
 
     public static final class StoreItem {
         public final String name;
@@ -81,61 +92,86 @@ public final class GitHubAppStore {
     private GitHubAppStore() {
     }
 
+    public static File getInstallStagingDir(Context ctx) {
+        File ext = ctx.getExternalCacheDir();
+        if (ext != null && (ext.exists() || ext.mkdirs()) && ext.canWrite()) {
+            ext.setReadable(true, false);
+            return ext;
+        }
+        try {
+            File dl = new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS), "AsserLauncher");
+            if (dl.exists() || dl.mkdirs()) {
+                dl.setReadable(true, false);
+                return dl;
+            }
+        } catch (Throwable ignored) {}
+        File internal = ctx.getCacheDir();
+        internal.setReadable(true, false);
+        return internal;
+    }
+
+    public static boolean isValidApkZip(File f) {
+        if (f == null || !f.exists() || f.length() < 1024L) return false;
+        FileInputStream fis = null;
+        try {
+            fis = new FileInputStream(f);
+            byte[] magic = new byte[4];
+            int n = fis.read(magic);
+            return n == 4 && magic[0] == 0x50 && magic[1] == 0x4B
+                    && magic[2] == 0x03 && magic[3] == 0x04;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            try { if (fis != null) fis.close(); } catch (Throwable ignored) {}
+        }
+    }
+
     public static List<StoreItem> fallbackCatalog() {
         List<StoreItem> list = new ArrayList<StoreItem>();
-        list.add(new StoreItem(
-                "F-Droid Classic",
-                "org.fdroid.fdroid",
-                "1.20.x",
-                14,
-                11.4,
-                true,
+        list.add(new StoreItem("F-Droid Classic (KitKat)", "org.fdroid.fdroid", "1.19", 14, 10.6, true,
                 "متجر التطبيقات الحرة المتوافق مع Android 4.4 KitKat بدون خدمات جوجل.",
-                "Open-source app store compatible with Android 4.4 KitKat (Zero-GMS).",
-                "https://f-droid.org/F-Droid.apk"));
-        list.add(new StoreItem(
-                "AsserLauncher TV",
-                "com.asser.launcher",
-                "latest",
-                19,
-                0.4,
-                false,
+                "Open-source app store (v1.19, minSdk 14) compatible with KitKat.",
+                "https://f-droid.org/repo/org.fdroid.fdroid_1019050.apk"));
+        list.add(new StoreItem("AsserLauncher TV", "com.asser.launcher", "latest", 19, 0.9, false,
                 "أحدث إصدار من لانشر AsserLauncher لشاشة التلفاز.",
                 "Latest AsserLauncher TV release.",
                 "https://github.com/savant47/asser-launcher/releases/latest/download/AsserLauncher-TV-latest.apk"));
         return list;
     }
 
-    private static HttpURLConnection openConnection(String urlStr) throws Exception {
-        URL url = new URL(urlStr);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        if (conn instanceof HttpsURLConnection && Build.VERSION.SDK_INT <= 21) {
-            try {
-                ((HttpsURLConnection) conn).setSSLSocketFactory(new Tls12SocketFactory());
-            } catch (Throwable t) {
-                DiagnosticLogger.log("STORE", "TLS1.2 patch warning: " + t.getMessage());
+    private static HttpURLConnection openWithRedirects(String urlStr) throws Exception {
+        String current = urlStr;
+        for (int hops = 0; hops < 6; hops++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            if (conn instanceof HttpsURLConnection && Build.VERSION.SDK_INT <= 21) {
+                try { ((HttpsURLConnection) conn).setSSLSocketFactory(new Tls12SocketFactory()); }
+                catch (Throwable ignored) {}
             }
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(20000);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", "AsserLauncher-TV/" + BuildConfig.VERSION_NAME);
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.length() == 0) throw new Exception("Empty redirect");
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            return conn;
         }
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(20000);
-        conn.setInstanceFollowRedirects(true);
-        conn.setRequestProperty("User-Agent", "AsserLauncher-TV/" + BuildConfig.VERSION_NAME);
-        return conn;
+        throw new Exception("Too many redirects");
     }
 
     public static List<StoreItem> fetchCatalog() {
         List<StoreItem> result = new ArrayList<StoreItem>();
         HttpURLConnection conn = null;
         try {
-            conn = openConnection(STORE_URL);
-            int code = conn.getResponseCode();
-            if (code != 200) {
-                DiagnosticLogger.log("STORE", "Catalog HTTP " + code + " — using fallback");
-                return fallbackCatalog();
-            }
-            String json = readAll(conn.getInputStream());
-            JSONObject root = new JSONObject(json);
-            JSONArray arr = root.optJSONArray("apps");
+            conn = openWithRedirects(STORE_URL);
+            if (conn.getResponseCode() != 200) return fallbackCatalog();
+            JSONArray arr = new JSONObject(readAll(conn.getInputStream())).optJSONArray("apps");
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.optJSONObject(i);
@@ -149,11 +185,10 @@ public final class GitHubAppStore {
                             o.optBoolean("essential", false),
                             o.optString("description", ""),
                             o.optString("descriptionEn", o.optString("description", "")),
-                            o.optString("apkUrl", "")
-                    ));
+                            o.optString("apkUrl", "")));
                 }
             }
-            DiagnosticLogger.log("STORE", "Loaded " + result.size() + " apps from GitHub");
+            DiagnosticLogger.log("STORE", "Loaded " + result.size() + " apps");
             return result.isEmpty() ? fallbackCatalog() : result;
         } catch (Throwable t) {
             DiagnosticLogger.log("ERROR", "Catalog fetch failed: " + t.getMessage());
@@ -164,8 +199,7 @@ public final class GitHubAppStore {
     }
 
     public static File downloadApk(Context ctx, String apkUrl, String fileName, DownloadCallback cb) throws Exception {
-        File dir = ctx.getExternalCacheDir();
-        if (dir == null) dir = ctx.getCacheDir();
+        File dir = getInstallStagingDir(ctx);
         String safeName = fileName.replaceAll("[^a-zA-Z0-9._-]", "_");
         if (!safeName.endsWith(".apk")) safeName += ".apk";
         File outFile = new File(dir, safeName);
@@ -175,11 +209,9 @@ public final class GitHubAppStore {
         InputStream in = null;
         FileOutputStream fos = null;
         try {
-            conn = openConnection(apkUrl);
+            conn = openWithRedirects(apkUrl);
             int code = conn.getResponseCode();
-            if (code >= 400) {
-                throw new Exception("HTTP " + code);
-            }
+            if (code >= 400) throw new Exception("HTTP " + code);
             int total = conn.getContentLength();
             in = new BufferedInputStream(conn.getInputStream());
             fos = new FileOutputStream(outFile);
@@ -195,13 +227,16 @@ public final class GitHubAppStore {
                 if (cb != null && now - lastNotify > 250L) {
                     lastNotify = now;
                     int pct = total > 0 ? (int) ((received * 100L) / total) : -1;
-                    long elapsedMs = Math.max(1L, now - start);
-                    int kbps = (int) ((received / 1024L) * 1000L / elapsedMs);
+                    int kbps = (int) ((received / 1024L) * 1000L / Math.max(1L, now - start));
                     cb.onProgress(pct, kbps);
                 }
             }
             fos.flush();
-            DiagnosticLogger.log("STORE", "Downloaded " + safeName + " (" + (received / 1024L) + " KB)");
+            outFile.setReadable(true, false);
+            if (!isValidApkZip(outFile)) {
+                throw new Exception("Downloaded file is not a valid APK ZIP (missing PK header)");
+            }
+            DiagnosticLogger.log("STORE", "Downloaded " + outFile.getAbsolutePath() + " (" + received + " bytes)");
             return outFile;
         } finally {
             try { if (in != null) in.close(); } catch (Throwable ignored) {}
@@ -212,7 +247,25 @@ public final class GitHubAppStore {
 
     public static void installApk(Context ctx, File apkFile) {
         try {
-            Uri uri = ApkFileProvider.uriForApk(ctx, apkFile);
+            apkFile.setReadable(true, false);
+            if (!isValidApkZip(apkFile)) {
+                DiagnosticLogger.log("ERROR", "Refusing install: invalid APK ZIP " + apkFile.getAbsolutePath());
+                return;
+            }
+            PackageInfo pi = ctx.getPackageManager()
+                    .getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+            String infoLog = pi != null
+                    ? (pi.packageName + " v" + pi.versionCode + " (" + pi.versionName + ")")
+                    : "unparsed";
+            DiagnosticLogger.log("STORE", "Staging install: " + apkFile.getAbsolutePath()
+                    + " bytes=" + apkFile.length() + " info=" + infoLog);
+
+            // CRITICAL KitKat fix: pause overlay clock BEFORE PackageInstaller opens
+            FloatingClockService.pauseForInstaller(ctx);
+
+            Uri uri = (Build.VERSION.SDK_INT >= 24)
+                    ? ApkFileProvider.uriForApk(ctx, apkFile)
+                    : Uri.fromFile(apkFile);
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, "application/vnd.android.package-archive");
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -220,8 +273,8 @@ public final class GitHubAppStore {
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             }
             ctx.startActivity(intent);
-            DiagnosticLogger.log("STORE", "Launched installer for " + apkFile.getName());
         } catch (Throwable t) {
+            FloatingClockService.resumeAfterInstaller(ctx);
             DiagnosticLogger.log("ERROR", "Installer launch failed: " + t.getMessage());
         }
     }
@@ -230,11 +283,10 @@ public final class GitHubAppStore {
         String current = "v" + BuildConfig.VERSION_NAME;
         HttpURLConnection conn = null;
         try {
-            conn = openConnection(RELEASES_API);
+            conn = openWithRedirects(RELEASES_API);
             conn.setRequestProperty("Accept", "application/vnd.github+json");
-            int code = conn.getResponseCode();
-            if (code != 200) {
-                return new UpdateInfo(false, "", current, "", "HTTP " + code);
+            if (conn.getResponseCode() != 200) {
+                return new UpdateInfo(false, "", current, "", "HTTP " + conn.getResponseCode());
             }
             JSONObject root = new JSONObject(readAll(conn.getInputStream()));
             String tag = root.optString("tag_name", "");
@@ -251,9 +303,8 @@ public final class GitHubAppStore {
                     }
                 }
             }
-            boolean isNewer = tag.length() > 0 && !tag.equalsIgnoreCase(current)
-                    && compareVersions(tag, current) > 0;
-            DiagnosticLogger.log("UPDATER", "Checked latest=" + tag + " current=" + current + " newer=" + isNewer);
+            boolean isNewer = tag.length() > 0 && compareVersions(tag, current) > 0;
+            DiagnosticLogger.log("UPDATER", "latest=" + tag + " current=" + current + " newer=" + isNewer);
             return new UpdateInfo(isNewer, tag, current, dlUrl, "");
         } catch (Throwable t) {
             DiagnosticLogger.log("ERROR", "Update check failed: " + t.getMessage());
@@ -276,20 +327,15 @@ public final class GitHubAppStore {
     }
 
     private static int safeInt(String s) {
-        try {
-            return Integer.parseInt(s.replaceAll("[^0-9]", ""));
-        } catch (Throwable t) {
-            return 0;
-        }
+        try { return Integer.parseInt(s.replaceAll("[^0-9]", "")); }
+        catch (Throwable t) { return 0; }
     }
 
     private static String readAll(InputStream in) throws Exception {
         BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
         StringBuilder sb = new StringBuilder();
         String line;
-        while ((line = br.readLine()) != null) {
-            sb.append(line);
-        }
+        while ((line = br.readLine()) != null) sb.append(line);
         br.close();
         return sb.toString();
     }

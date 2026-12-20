@@ -16,6 +16,10 @@ import java.nio.charset.Charset;
 public final class TvApiClient {
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
+    static {
+        try { System.setProperty("java.net.preferIPv4Stack", "true"); } catch (Throwable ignored) {}
+    }
+
     public static final class ApiResult {
         public final boolean ok;
         public final int httpCode;

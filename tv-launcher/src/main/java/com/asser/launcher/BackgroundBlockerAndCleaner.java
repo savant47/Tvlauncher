@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Aggressive non-root background RAM killer, stock TV launcher detector,
+ * Non-root background RAM killer showing live Free/Total MB, stock TV launcher detector,
  * optional root freeze helper (su -c pm disable), and ADB Wi-Fi command builder.
  */
 public final class BackgroundBlockerAndCleaner {
@@ -23,11 +23,13 @@ public final class BackgroundBlockerAndCleaner {
         public final int killedCount;
         public final int freeBeforeMb;
         public final int freeAfterMb;
+        public final int totalMb;
 
-        public CleanResult(int killedCount, int freeBeforeMb, int freeAfterMb) {
+        public CleanResult(int killedCount, int freeBeforeMb, int freeAfterMb, int totalMb) {
             this.killedCount = killedCount;
             this.freeBeforeMb = freeBeforeMb;
             this.freeAfterMb = freeAfterMb;
+            this.totalMb = totalMb;
         }
     }
 
@@ -46,6 +48,18 @@ public final class BackgroundBlockerAndCleaner {
         }
     }
 
+    public static int getTotalRamMb(Context ctx) {
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return 0;
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            return (int) (mi.totalMem / (1024L * 1024L));
+        } catch (Throwable t) {
+            return 468;
+        }
+    }
+
     public static List<String> detectStockLaunchersAndBloat(Context ctx) {
         Set<String> pkgs = new LinkedHashSet<String>();
         String self = ctx.getPackageName();
@@ -57,15 +71,12 @@ public final class BackgroundBlockerAndCleaner {
             if (homes != null) {
                 for (int i = 0; i < homes.size(); i++) {
                     String p = homes.get(i).activityInfo.packageName;
-                    if (p != null && !p.equals(self)) {
-                        pkgs.add(p);
-                    }
+                    if (p != null && !p.equals(self)) pkgs.add(p);
                 }
             }
         } catch (Throwable t) {
             DiagnosticLogger.log("RAM", "Home query failed: " + t.getMessage());
         }
-
         try {
             List<android.content.pm.ApplicationInfo> installed = pm.getInstalledApplications(0);
             for (int i = 0; i < installed.size(); i++) {
@@ -75,35 +86,27 @@ public final class BackgroundBlockerAndCleaner {
                 if (low.startsWith("com.cvte.")
                         || low.startsWith("com.mstar.")
                         || low.startsWith("com.android.launcher")
-                        || low.contains("tvlauncher")
-                        || low.contains("emulator")) {
+                        || low.contains("tvlauncher")) {
                     pkgs.add(p);
                 }
             }
-        } catch (Throwable ignored) {
-        }
+        } catch (Throwable ignored) {}
         return new ArrayList<String>(pkgs);
     }
 
     public static CleanResult cleanNow(Context ctx) {
         long start = System.currentTimeMillis();
         int before = getFreeRamMb(ctx);
+        int total = getTotalRamMb(ctx);
         int killed = 0;
         String self = ctx.getPackageName();
-
         try {
             ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) {
                 List<String> targets = detectStockLaunchersAndBloat(ctx);
                 for (int i = 0; i < targets.size(); i++) {
-                    String p = targets.get(i);
-                    try {
-                        am.killBackgroundProcesses(p);
-                        killed++;
-                    } catch (Throwable ignored) {
-                    }
+                    try { am.killBackgroundProcesses(targets.get(i)); killed++; } catch (Throwable ignored) {}
                 }
-
                 List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
                 if (procs != null) {
                     for (int i = 0; i < procs.size(); i++) {
@@ -114,11 +117,7 @@ public final class BackgroundBlockerAndCleaner {
                             if (p != null && !p.equals(self)
                                     && !p.equals("android")
                                     && !p.equals("com.android.systemui")) {
-                                try {
-                                    am.killBackgroundProcesses(p);
-                                    killed++;
-                                } catch (Throwable ignored) {
-                                }
+                                try { am.killBackgroundProcesses(p); killed++; } catch (Throwable ignored) {}
                             }
                         }
                     }
@@ -127,23 +126,18 @@ public final class BackgroundBlockerAndCleaner {
         } catch (Throwable t) {
             DiagnosticLogger.log("ERROR", "RAM clean failed: " + t.getMessage());
         }
-
         System.gc();
         int after = getFreeRamMb(ctx);
         DiagnosticLogger.log("RAM", "Cleaned " + killed + " targets: "
-                + before + "MB -> " + after + "MB");
+                + before + "MB -> " + after + "MB / " + total + "MB");
         DiagnosticLogger.logSlowOp("RAM", "cleanNow", start);
-        return new CleanResult(killed, before, after);
+        return new CleanResult(killed, before, after, total);
     }
 
     public static boolean isRootAvailable() {
-        String[] paths = new String[]{
-                "/system/xbin/su", "/system/bin/su", "/sbin/su", "/su/bin/su"
-        };
+        String[] paths = new String[]{"/system/xbin/su", "/system/bin/su", "/sbin/su", "/su/bin/su"};
         for (int i = 0; i < paths.length; i++) {
-            if (new File(paths[i]).exists()) {
-                return true;
-            }
+            if (new File(paths[i]).exists()) return true;
         }
         return false;
     }
@@ -154,9 +148,7 @@ public final class BackgroundBlockerAndCleaner {
             BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
             StringBuilder out = new StringBuilder();
             String line;
-            while ((line = br.readLine()) != null) {
-                out.append(line).append(' ');
-            }
+            while ((line = br.readLine()) != null) out.append(line).append(' ');
             br.close();
             int code = p.waitFor();
             String res = "exit=" + code + " " + out.toString().trim();

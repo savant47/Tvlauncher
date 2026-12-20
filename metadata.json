@@ -1,0 +1,6 @@
+{
+  "name": "AsserLauncher",
+  "description": "Ultra-light pure-Java tvOS-inspired Android TV launcher (Android 4.4.4+ KitKat) and standalone Phone Remote & Cast companion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

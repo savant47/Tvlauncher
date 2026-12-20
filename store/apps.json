@@ -1,0 +1,50 @@
+{
+  "catalogVersion": 1,
+  "repository": "savant47/asser-launcher",
+  "apps": [
+    {
+      "name": "F-Droid Classic",
+      "packageName": "org.fdroid.fdroid",
+      "version": "1.20.x",
+      "minSdk": 14,
+      "sizeMb": 11.4,
+      "essential": true,
+      "description": "متجر التطبيقات الحرة المتوافق مع Android 4.4 KitKat للوصول إلى تطبيقات خفيفة بدون خدمات جوجل.",
+      "descriptionEn": "Free & open-source app store compatible with Android 4.4 KitKat and zero Google services.",
+      "apkUrl": "https://f-droid.org/F-Droid.apk"
+    },
+    {
+      "name": "SmartTube (armeabi-v7a)",
+      "packageName": "com.teamsmart.videomanager.tv",
+      "version": "latest",
+      "minSdk": 19,
+      "sizeMb": 16.5,
+      "essential": false,
+      "description": "مشغل فيديو خفيف لشاشات Android TV القديمة (32-bit armeabi-v7a) بدون إعلانات.",
+      "descriptionEn": "Lightweight TV video player for older 32-bit armeabi-v7a Android TV boards.",
+      "apkUrl": "https://github.com/yuliskov/SmartTube/releases/latest/download/smarttube_beta_armeabi-v7a.apk"
+    },
+    {
+      "name": "Amaze File Manager",
+      "packageName": "com.amaze.filemanager",
+      "version": "3.10",
+      "minSdk": 19,
+      "sizeMb": 7.8,
+      "essential": false,
+      "description": "مدير ملفات خفيف لتصفح الفلاشة وتثبيت ملفات APK مباشرة على الشاشة.",
+      "descriptionEn": "Lightweight file manager for browsing USB drives and installing APKs directly.",
+      "apkUrl": "https://f-droid.org/repo/com.amaze.filemanager_109.apk"
+    },
+    {
+      "name": "AsserLauncher TV",
+      "packageName": "com.asser.launcher",
+      "version": "1.0.1",
+      "minSdk": 19,
+      "sizeMb": 0.4,
+      "essential": false,
+      "description": "تحديث لانشر AsserLauncher الخفيف طراز tvOS لشاشات Android 4.4.4.",
+      "descriptionEn": "AsserLauncher tvOS-inspired pure-Java launcher for Android 4.4.4+ TVs.",
+      "apkUrl": "https://github.com/savant47/asser-launcher/releases/latest/download/AsserLauncher-TV-latest.apk"
+    }
+  ]
+}

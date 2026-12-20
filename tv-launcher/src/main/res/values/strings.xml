@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AsserLauncher</string>
+    <string name="accessibility_service_label">Asser Remote Keys</string>
+    <string name="accessibility_service_desc">Enables Back, Home, and Recents buttons from Asser Remote over local Wi-Fi.</string>
+</resources>
